@@ -4,6 +4,19 @@
 
 ## 一句话状态
 
+**裁切侧补上 HDR→SDR 门控（和时间线侧同口径，修 Q1 环境暴露的缺口）**：裁切 /
+格式转换的 `ExportOptions.tonemap_hdr` 之前是「勾了就无脑插 `zscale=t=linear` 链」，
+没有像时间线侧 `asset_is_hdr` 那样按源的传递曲线先判断是不是 HDR。纯 SDR 素材上多走
+这条链，新版 ffmpeg 的 zimg 会直接报「no path between colorspaces」让整单导出失败
+（本机 ffmpeg 9.0.2 上 `clip` 的「滤镜与响度」`--ignored` 用例就是这么挂的）。修法：
+`clip/export.rs` 新增 `apply_hdr_gate`（`media::probe` 读一次源的色彩标签，`color.is_hdr()`
+为假或探测失败就把 `tonemap_hdr` 降掉，只记一条 `log_warn`，不让量不准标签把导出搞挂），
+在 `job.rs` 的 Keep 路径与 `cutout.rs` 的两段路径各调一次（都在任务线程里，不卡界面）。
+任何 ffmpeg 版本下都更正确：SDR 源本来就不该走 HDR 浮点转换（README 也写了「判定只看
+传递曲线，纯 SDR 素材不会多这一道浮点转换」），真 HDR（PQ/HLG）源照旧保留这条链。
+**已验证**：`cargo test` 785 全过、`cargo clippy --all-targets` 干净；`clip` 的
+`--ignored` 在 ffmpeg 9.0.2 下从 9/10 回到 **10/10**（那条 zscale 失败的就是被门控跳过的）。
+
 **M10-T16（字幕进阶）推进到 SRT / WebVTT / ASS 三格式往返**：SRT / VTT 在
 `timeline/subtitle/text.rs`（BOM、CRLF、省略小时、逗号点号混写都收，行内 `<i>` / `<font>` /
 `{\an8}` 读进来就剥掉），ASS 是 `subtitle::ass_script`（写，烧录与软字幕共用）+ 新的
@@ -206,6 +219,13 @@ commit**（一步撤销）。为了让 `app.rs` 回到 700 行以内，先把界
 950×535 稳 30fps、1280×720 24–26fps，**1080p 画布本机给不出来，没测**。
 
 ## 已验证
+
+- **裁切侧 HDR→SDR 门控（2026-11-14，ffmpeg 9.0.2 真跑）**：本机 ffmpeg 9.0.2 上 `clip`
+  的「滤镜与响度」`--ignored` 用例之前挂（SDR 测试源强开 `tonemap_hdr` → `zscale=t=linear`
+  报 no path）。补 `apply_hdr_gate` 后：SDR 源上该链被自动跳过（`log_warn` 一条），
+  `cargo test --test clip -- --ignored` 从 9/10 回到 **10/10**；`cargo test` 全量 785 全过、
+  `cargo clippy --all-targets` 干净。真 HDR（PQ/HLG）源仍保留整条 zscale/tonemap 链
+  （`apply_hdr_gate` 对 `color.is_hdr()==true` 的原样放行）。
 
 - **混音台有效增益指示（2026-11-14，窗口实测，脚本 `tmp/t18_open.ps1` + `tmp/t20_*.ps1`）**：
   同一条三音频轨工程（Music 三个自动化点 1s/3s/5s = 0.5/1.0/1.5，播放头 2s，Voice / FX 无点），
@@ -926,6 +946,15 @@ commit**（一步撤销）。为了让 `app.rs` 回到 700 行以内，先把界
 - `TODO.md` 被 `.gitignore` 忽略，本地的勾选与说明只在工作区，不进库。
 
 ## 下一步建议
+
+**测试环境坑（2026-11-14 本轮测试记录）**：本机 ffmpeg 拉到的是 9.0.2（gyan）与
+BtbN master 构建，都**没有 6.x**（6.x 直链已下线，gyan 只剩 release/master、BtbN 最新
+tag 只有 8.x/9.x）。6.x 装不回，所以 HDR 相关测试只能在新版 ffmpeg 上跑——这正是暴露
+出裁切侧漏 HDR 门控（Q1）的原因，已补 `apply_hdr_gate`。真 HDR（PQ/HLG 10-bit）素材在
+这台机器上**造不出来**（gyan essentials 的 libx264 只有 8-bit，`-pix_fmt yuv420p10le` 报
+`Error reinitializing filters`），所以门控的「真 HDR 源放行」那条路径在本机没端到端跑过，
+只由时间线侧的 `只有hdr素材才插tonemap链` 单测 + 门控代码逻辑保证；有 10-bit 编码器
+的机器上可以补一条真 HDR 裁切导出。
 
 **P0 / P1 全部完成**（T08 / T10 / T11 / T12 / T14），**T15 已按 ADR 0011 关闭**。
 **T16 的窗口验收已做完**（见「已验证」那一大段），四条验收判据都实测通过，TODO 勾成 `[x]`；

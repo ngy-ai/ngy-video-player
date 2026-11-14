@@ -62,11 +62,13 @@ pub(super) fn split_segments(range: ClipRange, duration: f64) -> Vec<ClipRange> 
 /// 启动多段任务。`burn` 是已经抽好的字幕文件，各段共用同一份。
 pub(super) fn start(
     executable: &Path,
-    request: ClipRequest,
+    mut request: ClipRequest,
     encoder: &'static str,
     burn: Option<PathBuf>,
     tx: UnboundedSender<ClipEvent>,
 ) -> Result<ClipJob> {
+    // HDR 门控（同 job.rs Keep 路径）：源不是 PQ / HLG 时把 `tonemap_hdr` 降掉。
+    export::apply_hdr_gate(&mut request);
     let (parts, targets, concat_to) = if request.kind == CutKind::Split {
         let parts = split_segments(request.range, request.duration);
         if parts.is_empty() {

@@ -243,6 +243,8 @@ impl ClipJob {
             };
             return super::cutout::start(&executable, request, encoder, burn, tx);
         }
+        // HDR 门控：源不是 PQ / HLG 时把 `tonemap_hdr` 降掉，避免 zscale 在 SDR 源上报 no path。
+        export::apply_hdr_gate(&mut request);
         // 流复制只能在关键帧上起步，探测放在拼命令之前。
         let (mut request, aligned) = align_to_keyframe(&executable, request);
         // 两遍响度：先空跑一遍量出整段的响度。测量失败就退回单遍——多花的时间

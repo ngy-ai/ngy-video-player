@@ -386,6 +386,35 @@ fn subtitle_filter(path: &Path) -> String {
     format!("subtitles=filename='{}'", effects::filter_path(path))
 }
 
+/// HDR→SDR 色调映射的门控（和时间线侧的 `asset_is_hdr` 同口径，见 ADR 0007）：
+/// 只有源真是 HDR（PQ / HLG 传递曲线）时才保留 `tonemap_hdr`。
+///
+/// 纯 SDR 素材上多插一条 `zscale=t=linear` 链除了白跑一遍浮点转换，还会在新版
+/// ffmpeg 的 zimg 上直接报「no path between colorspaces」，让整单导出失败——
+/// 所以拼命令前先探一次源，不是 HDR 就把选项降掉，链自然少一截。探测读不出
+/// 色彩标签时同样保守降级：导出不该因为「量不准标签」而挂掉。
+///
+/// 探测要起一次 `ffmpeg -i`（只读文件头，不解码），放在任务线程里跑，不卡界面。
+pub(super) fn apply_hdr_gate(request: &mut ClipRequest) {
+    if !request.options.tonemap_hdr || !request.options.filters_available() {
+        return;
+    }
+    match crate::media::probe(&request.input) {
+        Ok(info) if info.color.is_hdr() => {}
+        Ok(info) => {
+            log_warn!(
+                "源不是 HDR 素材（色彩标签 {}），自动跳过 HDR→SDR 色调映射",
+                info.color.tags
+            );
+            request.options.tonemap_hdr = false;
+        }
+        Err(error) => {
+            log_warn!("读不出源的色彩标签（{error:#}），跳过 HDR→SDR 色调映射");
+            request.options.tonemap_hdr = false;
+        }
+    }
+}
+
 /// 拼 ffmpeg 参数。
 ///
 /// `burn` 是已经抽好的字幕文件；有值时把它烧进画面，并且不再复制内置字幕轨。
