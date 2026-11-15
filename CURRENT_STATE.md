@@ -950,11 +950,13 @@ commit**（一步撤销）。为了让 `app.rs` 回到 700 行以内，先把界
 **测试环境坑（2026-11-14 本轮测试记录）**：本机 ffmpeg 拉到的是 9.0.2（gyan）与
 BtbN master 构建，都**没有 6.x**（6.x 直链已下线，gyan 只剩 release/master、BtbN 最新
 tag 只有 8.x/9.x）。6.x 装不回，所以 HDR 相关测试只能在新版 ffmpeg 上跑——这正是暴露
-出裁切侧漏 HDR 门控（Q1）的原因，已补 `apply_hdr_gate`。真 HDR（PQ/HLG 10-bit）素材在
-这台机器上**造不出来**（gyan essentials 的 libx264 只有 8-bit，`-pix_fmt yuv420p10le` 报
-`Error reinitializing filters`），所以门控的「真 HDR 源放行」那条路径在本机没端到端跑过，
-只由时间线侧的 `只有hdr素材才插tonemap链` 单测 + 门控代码逻辑保证；有 10-bit 编码器
-的机器上可以补一条真 HDR 裁切导出。
+出裁切侧漏 HDR 门控（Q1）的原因，已补 `apply_hdr_gate`。造真 HDR 10-bit 素材要用 **libx265**（gyan essentials 的 libx264 只有 8-bit，`-pix_fmt yuv420p10le` 报
+`Error reinitializing filters`），且传递曲线必须写进 HEVC VUI——`-color_trc` 不会进 VUI，
+只有 `-x265-params "transfer=16"`（PQ）/`"transfer=18"`（HLG）配 `-tag:v hvc1` 才写得出，
+`ffmpeg -i` 才会报 `smpte2084` / `arib-std-b67`。门控两条分支都端到端钉住了：
+`tests/clip.rs` 的「滤镜与响度」= SDR 源被 `apply_hdr_gate` 降级、`zscale` 链跳过；
+「真hdr素材保留整条色调映射链」= 真 PQ 源被 probe 认出 HDR、整条 `zscale=t=linear` 链
+保留且 ffmpeg 真跑通（本机 9.0.2 实跑 ok，1.5s）。
 
 **P0 / P1 全部完成**（T08 / T10 / T11 / T12 / T14），**T15 已按 ADR 0011 关闭**。
 **T16 的窗口验收已做完**（见「已验证」那一大段），四条验收判据都实测通过，TODO 勾成 `[x]`；

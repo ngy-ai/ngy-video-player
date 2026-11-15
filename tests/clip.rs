@@ -120,6 +120,99 @@ fn sample_with_subtitle(ffmpeg: &Path, dir: &Path) -> PathBuf {
     input
 }
 
+/// 生成一段 4 秒的 10-bit PQ（smpte2084）HDR 视频 + 一条音调，用来验证真 HDR 源上
+/// 门控**放行**整条 `zscale=t=linear` 色调映射链（SDR 源这条链被 `apply_hdr_gate`
+/// 自动跳过，见「滤镜与响度」那条形成对照）。
+///
+/// libx264 只有 8-bit，10-bit 得用 libx265，并且要把传递曲线写进 HEVC VUI
+/// （`-x265-params transfer=16`，16 = smpte2084）——`ffmpeg -i` 读得出 `smpte2084`
+/// 才算真 HDR，`media::probe` 的 `is_hdr()` 才认得。
+fn sample_hdr(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let input = dir.join("in-hdr.mkv");
+    let generated = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=25:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            // 把 PQ（smpte2084）传递曲线写进 VUI：`-color_trc` 不会进 VUI，
+            // 只有 `-x265-params transfer=16`（16 = smpte2084）才写进去。
+            "-x265-params",
+            "colorprim=9:transfer=16:colormatrix=9:flags=1",
+            "-tag:v",
+            "hvc1",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&input)
+        .status()
+        .expect("生成 HDR 测试视频失败");
+    assert!(
+        generated.success(),
+        "生成 HDR 测试视频失败（本机 ffmpeg 需要 10-bit libx265）"
+    );
+    input
+}
+
+/// 真 HDR（PQ）源上 `tonemap_hdr` 应当保留整条 `zscale=t=linear` 色调映射链并真跑通：
+/// 这是 `apply_hdr_gate` 的「放行」分支，与 SDR 源被自动降级（见「滤镜与响度」）相对。
+#[test]
+#[ignore = "需要本机安装 ffmpeg（10-bit libx265 编码器）"]
+fn 真hdr素材保留整条色调映射链() {
+    let ffmpeg = ngy_video_player::platform::ffmpeg::executable().expect("本机没有 ffmpeg");
+    let dir = std::env::temp_dir().join(format!("ngy-clip-hdr-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = sample_hdr(&ffmpeg, &dir);
+
+    // 门控的关键输入：probe 必须认得这是 HDR（PQ/HLG 传递曲线），`apply_hdr_gate`
+    // 才会保留 `tonemap_hdr`。读不出标签时门控会降级——所以这里先钉住「确实认得」。
+    let info = ngy_video_player::media::probe(&input).expect("探测 HDR 源");
+    assert!(
+        info.color.is_hdr(),
+        "源应当被识别为 HDR（smpte2084/arib-std-b67），否则门控会跳过这条链：{:?}",
+        info.color.tags
+    );
+
+    let output = dir.join("hdr-graded.mkv");
+    let request = ClipRequest {
+        input,
+        output: output.clone(),
+        range: ClipRange {
+            start: 0.5,
+            end: 2.5,
+        },
+        options: ExportOptions {
+            // 真 HDR 源：这条 `zscale` 链必须保留，ffmpeg 要能真跑通。
+            tonemap_hdr: true,
+            ..ExportOptions::default()
+        },
+        burn: None,
+        loudness: None,
+        kind: CutKind::Keep,
+        duration: 4.0,
+    };
+    let (outcome, _progress) = run(request);
+
+    match outcome {
+        ClipOutcome::Finished(paths) => assert_eq!(paths, vec![output.clone()]),
+        other => panic!("HDR 源的色调映射链被 ffmpeg 拒绝: {other:?}"),
+    }
+    assert_output(&output);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 #[ignore = "需要本机安装 ffmpeg"]
 fn 烧录内置字幕() {
