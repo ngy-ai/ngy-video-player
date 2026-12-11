@@ -34,6 +34,9 @@ impl PlayerApp {
             self.seek_timeline_by(delta, cx);
             return;
         }
+        // 方向键也是一次跳转：先记下当前位置，回跳才有落点。
+        self.remember_before_seek();
+        self.note_seek_target((self.snapshot.position + delta).max(0.0));
         self.send(Command::SeekRelative(delta));
         let arrow = if delta > 0.0 { "⏩" } else { "⏪" };
         self.flash(format!("{arrow} {:.0}s", delta.abs()));

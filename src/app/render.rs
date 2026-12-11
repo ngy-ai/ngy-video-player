@@ -501,6 +501,7 @@ impl Drop for PlayerApp {
     fn drop(&mut self) {
         // 退出前补最后一次进度：播放中写盘按 30 秒摊开，最后这几秒不该丢。
         self.track_playback_progress();
+        self.remember_before_seek();
         self.progress.save();
         // 窗口关闭时必须让 mpv 停下来，否则音频线程会继续跑到进程退出。
         if let Some(engine) = &self.engine {

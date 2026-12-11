@@ -273,12 +273,14 @@ pub struct PlayerApp {
     convert_generation: u64,
     /// A-B 循环的标记点。
     ab_loop: AbLoop,
-    /// 逐个文件的播放进度（最多 10 条）。
+    /// 逐个文件的播放进度：停留位置 + 最多 10 条书签。
     progress: ProgressStore,
     /// 上一次记进 `progress` 的位置。播放中位置一直在变，隔一段才写一次。
     progress_seen: Option<(PathBuf, f64)>,
     /// 上一次把进度写盘的时刻。写盘比写内存更贵，按间隔摊开。
     progress_saved_at: Instant,
+    /// 上一次看到的暂停状态。用来只在「刚暂停」那一刻记一条书签。
+    progress_paused: bool,
     /// 「播放进度」面板是否打开。
     progress_dialog: bool,
     /// 用户从进度列表里手工挑了一条：下一次装载这个文件要落到的位置。

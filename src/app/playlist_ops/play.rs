@@ -4,11 +4,11 @@ use super::super::*;
 
 impl PlayerApp {
     pub(in crate::app) fn on_ended(&mut self, reason: EndReason, cx: &mut Context<Self>) {
-        // 正常放完（含单集循环）等于「看完了」：把这条进度删掉，下次重开从头放，
-        // 而不是续在最后一帧。换片 / 停止不走到这里，进度留给下一次。
+        // 正常放完（含单集循环）等于「看完了」：把这个文件的位置全删掉，下次重开
+        // 从头放，而不是续在最后一帧。换片 / 停止不走到这里，进度留给下一次。
         if reason == EndReason::Eof {
             if let Some(path) = self.snapshot.path.clone()
-                && self.progress.forget(&path)
+                && self.progress.clear_file(&path)
             {
                 self.progress.save();
             }
@@ -110,6 +110,8 @@ impl PlayerApp {
         // 换片前先把当前位置记下来：下面马上就把快照里的位置归零了，
         // 等引擎的 Dirty 回来时「上一部看到哪儿」已经没了。
         self.track_playback_progress();
+        // 换片也算一次离开：在旧文件上留一条书签，回来时列表里能看到。
+        self.remember_before_seek();
         let url = path.to_string_lossy().to_string();
         // 起点有两种来源：用户从进度列表里明确挑的那一条优先，其次是
         // 「打开时自动续播」开关决定的自动续播。都没有就从 0 开始。

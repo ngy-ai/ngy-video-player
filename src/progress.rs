@@ -1,4 +1,13 @@
-//! 播放进度：记住每个视频文件看到哪儿，最多保留 [`PROGRESS_LIMIT`] 条。
+//! 播放进度：同一个视频文件最多记 [`MARKS_PER_FILE`] 个位置（书签）。
+//!
+//! 用途有两个：
+//!
+//! 1. 打开文件时从最近停留的位置接着放（`last_position`）；
+//! 2. 拖动过进度条之后，能回到拖动前的位置——每次跳转前都会先把当前位置记一条。
+//!
+//! 两笔账分开记：`last_position` 跟着播放走（每几秒更新一次，不占书签名额），
+//! `marks` 只在跳转前、暂停、手工记、退出时增加。不分开的话，一次「跳到旧书签」
+//! 会把跳走前的位置写成最新的书签，自动续播就跟错地方了。
 //!
 //! 和设置分开存（`progress.json`）：进度几秒就变一次，设置基本不动；分开写既省
 //! 重复序列化，坏一份也不至于把音量、解码方式一起丢了。
@@ -11,47 +20,70 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 最多保留多少条进度。再多也翻不过来，还会把真正想接着看的那几条挤下去。
-pub const PROGRESS_LIMIT: usize = 10;
+/// 一个文件最多保留多少条书签。再多也翻不过来，还会把真正想回到的那几条挤下去。
+pub const MARKS_PER_FILE: usize = 10;
 
-/// 不到这个秒数就不记：刚打开就退出、片头还没看完的进度没有续播价值。
+/// 进度表里最多记多少个文件（最近用过的优先）。防止看过的片子无限往里堆。
+pub const FILE_LIMIT: usize = 50;
+
+/// 不到这个秒数就不记：片头还没看过的位置没有续播价值。
 pub const MIN_POSITION: f64 = 5.0;
 
-/// 离结尾这么近算「看完了」：不再续播，下次从头开始。
+/// 离结尾这么近算「看完了」：不再续播，这条记录连文件一起清掉。
 pub const END_MARGIN: f64 = 5.0;
 
-/// 一条进度记录。
+/// 两个位置相差不到这个秒数就当作同一条书签。
+pub const MERGE_DISTANCE: f64 = 1.0;
+
+/// 一个位置（书签）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ProgressEntry {
-    /// 绝对路径。文件和它的进度是一一对应的，换路径就是另一条记录。
-    pub path: PathBuf,
-    /// 上次离开时的播放位置（秒）。
+pub struct Bookmark {
+    /// 位置（秒）。
     pub position: f64,
-    /// 当时探测到的总时长（秒）；0 表示还不知道。
-    #[serde(default)]
-    pub duration: f64,
-    /// 最后一次更新的 Unix 秒。只用于展示「上次看的」，排序仍以列表顺序为准。
+    /// 记下它的 Unix 秒。只用于展示「什么时候记的」，排序仍以列表顺序为准。
     #[serde(default)]
     pub updated: u64,
 }
 
-impl ProgressEntry {
-    /// 该不该从这条记录续播：太靠前或快看完都不续。
-    pub fn resumable(&self) -> bool {
+impl Bookmark {
+    /// 该不该从这里续播：太靠前或快看完都不续。
+    fn resumable(&self, duration: f64) -> bool {
         if !self.position.is_finite() || self.position < MIN_POSITION {
             return false;
         }
-        if self.duration.is_finite() && self.duration > END_MARGIN {
-            return self.position < self.duration - END_MARGIN;
+        if duration.is_finite() && duration > END_MARGIN {
+            return self.position < duration - END_MARGIN;
         }
         true
     }
 }
 
-/// 全部进度记录，最近的排在最前面。
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// 一个文件的全部记录，书签里最近记的排在最前面。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileProgress {
+    /// 绝对路径。文件和它的记录是一一对应的，换路径就是另一条记录。
+    pub path: PathBuf,
+    /// 最近一次探测到的总时长（秒）；0 表示还不知道。
+    #[serde(default)]
+    pub duration: f64,
+    /// 上一次实际停留的位置（秒）。自动续播看它，不占 [`MARKS_PER_FILE`] 的名额。
+    ///
+    /// 用 `Option` 是为了区分「从没记过」与「明确停在 0」：后者说明用户主动拖回了
+    /// 开头，下次就该从 0 开始，而不是退回某条旧书签。
+    #[serde(default)]
+    pub last_position: Option<f64>,
+    /// 最后一次更新的 Unix 秒。文件按它排序（最近看过的在前）。
+    #[serde(default)]
+    pub updated: u64,
+    #[serde(default)]
+    pub marks: Vec<Bookmark>,
+}
+
+/// 全部文件的进度记录，最近用过的文件排在最前面。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProgressStore {
-    entries: Vec<ProgressEntry>,
+    files: Vec<FileProgress>,
 }
 
 impl ProgressStore {
@@ -64,7 +96,17 @@ impl ProgressStore {
             Err(_) => return Self::default(),
         };
         match serde_json::from_str::<Self>(&text) {
-            Ok(store) => store.sanitized(),
+            Ok(store) => {
+                let store = store.sanitized();
+                if store.files.is_empty()
+                    && let Some(legacy) = parse_legacy(&text)
+                {
+                    // 旧版 `progress.json` 一个文件只有一条位置（`entries` 列表）：
+                    // 读进来当该文件唯一的一条书签，别让升级把记录吃掉。
+                    return legacy.sanitized();
+                }
+                store
+            }
             Err(error) => {
                 log_warn!("播放进度文件解析失败，按空列表处理: {error}");
                 Self::default()
@@ -72,20 +114,49 @@ impl ProgressStore {
         }
     }
 
-    /// 给手改过的文件兜底：坏值、重复路径、超量都收一收，别让界面读到负数时间。
+    /// 给手改过的文件兜底：坏值、重复文件 / 重复位置、超量都收一收。
     fn sanitized(mut self) -> Self {
-        self.entries
-            .retain(|entry| entry.position.is_finite() && entry.position < f64::MAX);
         let mut seen: Vec<PathBuf> = Vec::new();
-        self.entries.retain(|entry| {
-            if seen.contains(&entry.path) {
-                false
-            } else {
-                seen.push(entry.path.clone());
-                true
+        self.files.retain(|file| {
+            if seen.contains(&file.path) {
+                return false;
             }
+            seen.push(file.path.clone());
+            true
         });
-        self.entries.truncate(PROGRESS_LIMIT);
+        for file in &mut self.files {
+            if !file
+                .last_position
+                .is_some_and(|position| position.is_finite() && position >= 0.0)
+            {
+                file.last_position = None;
+            }
+            if !file.duration.is_finite() || file.duration < 0.0 {
+                file.duration = 0.0;
+            }
+            file.marks
+                .retain(|mark| mark.position.is_finite() && mark.position >= 0.0);
+            let mut kept: Vec<Bookmark> = Vec::new();
+            for mark in file.marks.drain(..) {
+                if kept
+                    .iter()
+                    .any(|other| (other.position - mark.position).abs() <= MERGE_DISTANCE)
+                {
+                    continue;
+                }
+                kept.push(mark);
+            }
+            kept.truncate(MARKS_PER_FILE);
+            file.marks = kept;
+        }
+        // 既没有书签也没有停留位置的条目没有意义（老版本写过空列表）。
+        self.files.retain(|file| {
+            !file.marks.is_empty()
+                || file
+                    .last_position
+                    .is_some_and(|position| position >= MIN_POSITION)
+        });
+        self.files.truncate(FILE_LIMIT);
         self
     }
 
@@ -113,30 +184,86 @@ impl ProgressStore {
         Ok(())
     }
 
-    pub fn entries(&self) -> &[ProgressEntry] {
-        &self.entries
-    }
-
+    /// 进度表里还有没有文件。菜单据此决定要不要显示条数。
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.files.is_empty()
     }
 
-    pub fn get(&self, path: &Path) -> Option<&ProgressEntry> {
-        self.entries.iter().find(|entry| entry.path == path)
+    pub fn files(&self) -> &[FileProgress] {
+        &self.files
     }
 
-    /// 该从哪一秒接着放。没有记录、太靠前、快看完都返回 `None`。
-    pub fn resume(&self, path: &Path) -> Option<f64> {
+    pub fn get(&self, path: &Path) -> Option<&FileProgress> {
+        self.files.iter().find(|file| file.path == path)
+    }
+
+    /// 某个文件的书签，最近的在前。
+    pub fn marks(&self, path: &Path) -> &[Bookmark] {
         self.get(path)
-            .filter(|entry| entry.resumable())
-            .map(|entry| entry.position)
+            .map(|file| file.marks.as_slice())
+            .unwrap_or(&[])
     }
 
-    /// 记下 `path` 的位置。返回 `true` 表示列表有变化、值得落盘。
+    pub fn count(&self, path: &Path) -> usize {
+        self.get(path).map(|file| file.marks.len()).unwrap_or(0)
+    }
+
+    /// 该从哪一秒接着放：上一次实际停留的位置；没有就用最近的一条书签。
+    pub fn resume(&self, path: &Path) -> Option<f64> {
+        let file = self.get(path)?;
+        let position = match file.last_position {
+            Some(position) => position,
+            None => file.marks.first()?.position,
+        };
+        Bookmark {
+            position,
+            updated: 0,
+        }
+        .resumable(file.duration)
+        .then_some(position)
+    }
+
+    /// 跟着播放更新「上一次停留的位置」。不增加书签。返回 `true` 表示值得落盘。
+    pub fn set_position(&mut self, path: &Path, position: f64, duration: f64) -> bool {
+        if !position.is_finite() || position < 0.0 {
+            return false;
+        }
+        let duration = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
+        let mut file = match self.take_file(path) {
+            Some(file) => file,
+            None => {
+                // 停在 0 附近还值得建条目（用户可能马上接着看），但位置太靠前就没有
+                // 续播价值；等真的过了 MIN_POSITION 再建。
+                if position < MIN_POSITION {
+                    return false;
+                }
+                new_file(path)
+            }
+        };
+        let changed = match file.last_position {
+            Some(previous) => (previous - position).abs() > 0.5 || file.duration != duration,
+            None => true,
+        };
+        file.last_position = Some(position);
+        if duration > 0.0 {
+            file.duration = duration;
+        }
+        file.updated = now_secs();
+        self.files.insert(0, file);
+        self.files.truncate(FILE_LIMIT);
+        changed
+    }
+
+    /// 记一条书签。返回 `true` 表示列表有变化、值得落盘。
     ///
-    /// 位置太靠前不建新记录，也不删旧的：刚打开文件时播放器会给一串 0 附近的
-    /// 位置，若在这里删记录，自动续播还没落地就把用户之前的进度抹掉了。
-    pub fn record(&mut self, path: &Path, position: f64, duration: f64) -> bool {
+    /// 与已有书签约 1 秒内视为同一条（只挪到最前），避免一次拖动松手后连着记好几次。
+    /// 位置太靠前不建新记录，也不删旧的：刚打开文件时播放器会给一串 0 附近的位置，
+    /// 若在这里删记录，自动续播还没落地就把用户之前的书签抹掉了。
+    pub fn add_mark(&mut self, path: &Path, position: f64, duration: f64) -> bool {
         if !position.is_finite() || position < MIN_POSITION {
             return false;
         }
@@ -145,46 +272,121 @@ impl ProgressStore {
         } else {
             0.0
         };
-        // 看到结尾就算看完：下次重开从头放，而不是续在最后一帧。
+        // 看到结尾就算看完：整份记录清掉，下次重开从头放。
         if duration > END_MARGIN && position >= duration - END_MARGIN {
-            return self.forget(path);
+            return self.clear_file(path);
         }
-        match self.entries.first() {
-            Some(entry)
-                if entry.path == path
-                    && (entry.position - position).abs() < 1.0
-                    && (entry.duration - duration).abs() < 0.5 =>
-            {
-                return false;
-            }
-            _ => {}
+        let mut file = self.take_file(path).unwrap_or_else(|| new_file(path));
+        if duration > 0.0 {
+            file.duration = duration;
         }
-        self.entries.retain(|entry| entry.path != path);
-        self.entries.insert(
+        if file.last_position.is_none() {
+            file.last_position = Some(position);
+        }
+        file.marks
+            .retain(|mark| (mark.position - position).abs() > MERGE_DISTANCE);
+        file.marks.insert(
             0,
-            ProgressEntry {
-                path: path.to_path_buf(),
+            Bookmark {
                 position,
-                duration,
                 updated: now_secs(),
             },
         );
-        self.entries.truncate(PROGRESS_LIMIT);
+        file.marks.truncate(MARKS_PER_FILE);
+        file.updated = now_secs();
+        self.files.insert(0, file);
+        self.files.truncate(FILE_LIMIT);
         true
     }
 
-    /// 删掉一个文件的记录。返回 `true` 表示确实删掉了。
-    pub fn forget(&mut self, path: &Path) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|entry| entry.path != path);
-        before != self.entries.len()
+    /// 把文件从列表里取出来（顺带保持「最近用过的在前」由调用方重新插入）。
+    fn take_file(&mut self, path: &Path) -> Option<FileProgress> {
+        let index = self.files.iter().position(|file| file.path == path)?;
+        Some(self.files.remove(index))
     }
 
-    pub fn clear(&mut self) -> bool {
-        let changed = !self.entries.is_empty();
-        self.entries.clear();
+    /// 删掉某个位置上的一条书签。返回 `true` 表示确实删掉了。
+    pub fn remove(&mut self, path: &Path, position: f64) -> bool {
+        let Some(index) = self.files.iter().position(|file| file.path == path) else {
+            return false;
+        };
+        let file = &mut self.files[index];
+        let before = file.marks.len();
+        file.marks
+            .retain(|mark| (mark.position - position).abs() > 0.01);
+        if file.marks.len() == before {
+            return false;
+        }
+        // 书签删光了但还记着停留位置时保留条目：自动续播仍需要它。
+        let empty = file.marks.is_empty()
+            && !file
+                .last_position
+                .is_some_and(|position| position >= MIN_POSITION);
+        if empty {
+            self.files.remove(index);
+        }
+        true
+    }
+
+    /// 清掉一个文件的全部记录。返回 `true` 表示确实有东西被删。
+    pub fn clear_file(&mut self, path: &Path) -> bool {
+        let before = self.files.len();
+        self.files.retain(|file| file.path != path);
+        before != self.files.len()
+    }
+
+    pub fn clear_all(&mut self) -> bool {
+        let changed = !self.files.is_empty();
+        self.files.clear();
         changed
     }
+}
+
+fn new_file(path: &Path) -> FileProgress {
+    FileProgress {
+        path: path.to_path_buf(),
+        duration: 0.0,
+        last_position: None,
+        updated: 0,
+        marks: Vec::new(),
+    }
+}
+
+/// 旧版格式（`{ "entries": [{ path, position, duration, updated }] }`）。
+///
+/// 第一次实现时一个文件只有一条位置；这里读成一个文件一条书签，升级时不丢数据。
+fn parse_legacy(text: &str) -> Option<ProgressStore> {
+    #[derive(Deserialize)]
+    struct LegacyStore {
+        #[serde(default)]
+        entries: Vec<LegacyEntry>,
+    }
+    #[derive(Deserialize)]
+    struct LegacyEntry {
+        path: PathBuf,
+        position: f64,
+        #[serde(default)]
+        duration: f64,
+        #[serde(default)]
+        updated: u64,
+    }
+
+    let legacy: LegacyStore = serde_json::from_str(text).ok()?;
+    let files = legacy
+        .entries
+        .into_iter()
+        .map(|entry| FileProgress {
+            path: entry.path,
+            duration: entry.duration,
+            last_position: Some(entry.position),
+            updated: entry.updated,
+            marks: vec![Bookmark {
+                position: entry.position,
+                updated: entry.updated,
+            }],
+        })
+        .collect::<Vec<_>>();
+    (!files.is_empty()).then_some(ProgressStore { files })
 }
 
 fn now_secs() -> u64 {
@@ -198,127 +400,203 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
-    fn store(paths: &[&str]) -> ProgressStore {
-        let mut store = ProgressStore::default();
-        for path in paths {
-            store.record(Path::new(path), 30.0, 600.0);
-        }
-        store
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(format!("e:/media/{name}.mp4"))
     }
 
     #[test]
-    fn 最多保留十条且最新的在最前面() {
+    fn 同一个文件最多记十条且最新的在前() {
+        let file = path("a");
         let mut store = ProgressStore::default();
-        for index in 0..(PROGRESS_LIMIT + 3) {
-            store.record(
-                Path::new(&format!("e:/media/{index}.mp4")),
-                index as f64 * 10.0 + 10.0,
-                600.0,
-            );
+        for index in 0..(MARKS_PER_FILE + 3) {
+            store.add_mark(&file, index as f64 * 10.0 + 10.0, 600.0);
         }
-        assert_eq!(store.entries().len(), PROGRESS_LIMIT);
+        let marks = store.marks(&file);
+        assert_eq!(marks.len(), MARKS_PER_FILE);
+        assert!((marks[0].position - (MARKS_PER_FILE as f64 + 3.0) * 10.0).abs() < 0.001);
+        // 最早的三条被挤掉。
+        assert!(marks.iter().all(|mark| (mark.position - 10.0).abs() > 0.01));
+    }
+
+    #[test]
+    fn 不同文件各自记账() {
+        let mut store = ProgressStore::default();
+        store.add_mark(&path("a"), 30.0, 600.0);
+        store.add_mark(&path("b"), 40.0, 600.0);
+        assert_eq!(store.count(&path("a")), 1);
+        assert_eq!(store.count(&path("b")), 1);
+        // 最近碰过的文件排最前。
+        assert_eq!(store.files()[0].path, path("b"));
+    }
+
+    #[test]
+    fn 一秒内的位置合并成一条() {
+        let file = path("a");
+        let mut store = ProgressStore::default();
+        store.add_mark(&file, 30.0, 600.0);
+        store.add_mark(&file, 30.4, 600.0);
+        store.add_mark(&file, 30.9, 600.0);
+        assert_eq!(store.count(&file), 1);
+        assert!((store.marks(&file)[0].position - 30.9).abs() < 0.001);
+    }
+
+    #[test]
+    fn 拖动前的旧位置仍然留着() {
+        // 这正是需求：拖到 300 之后，还能回到拖动前的 100。
+        let file = path("a");
+        let mut store = ProgressStore::default();
+        store.set_position(&file, 100.0, 600.0);
+        store.add_mark(&file, 100.0, 600.0);
+        store.set_position(&file, 300.0, 600.0);
+        let marks = store.marks(&file);
+        assert_eq!(marks.len(), 1);
+        assert!((marks[0].position - 100.0).abs() < 0.001);
+        assert_eq!(store.resume(&file), Some(300.0));
+    }
+
+    #[test]
+    fn 跳到旧书签后自动续播仍看实际停留位置() {
+        let file = path("a");
+        let mut store = ProgressStore::default();
+        store.set_position(&file, 300.0, 600.0);
+        // 跳到 100：先记一条 300 的书签，再把停留位置改成 100。
+        store.add_mark(&file, 300.0, 600.0);
+        store.set_position(&file, 100.0, 600.0);
+        assert_eq!(store.count(&file), 1);
         assert_eq!(
-            store.entries()[0].path,
-            PathBuf::from(format!("e:/media/{}.mp4", PROGRESS_LIMIT + 2)),
-            "最后记的那条排最前"
-        );
-        assert!(
-            store.get(Path::new("e:/media/0.mp4")).is_none(),
-            "最早的三条被挤掉"
+            store.resume(&file),
+            Some(100.0),
+            "续播跟着实际位置，不是最新书签"
         );
     }
 
     #[test]
-    fn 同一个文件只留一条并挪到最前() {
-        let mut store = store(&["a.mp4", "b.mp4"]);
-        assert!(store.record(Path::new("a.mp4"), 120.0, 600.0));
-        assert_eq!(store.entries().len(), 2);
-        assert_eq!(store.entries()[0].path, PathBuf::from("a.mp4"));
-        let entry = store.get(Path::new("a.mp4")).unwrap();
-        assert!((entry.position - 120.0).abs() < 0.001);
-        assert_eq!(entry.duration, 600.0);
-    }
-
-    #[test]
-    fn 位置没变时不算改动() {
-        let mut store = store(&["a.mp4"]);
-        assert!(!store.record(Path::new("a.mp4"), 30.4, 600.0));
-        assert!(!store.record(Path::new("a.mp4"), 30.6, 600.0));
-        assert!(store.record(Path::new("a.mp4"), 32.0, 600.0));
-    }
-
-    #[test]
-    fn 太靠前与快看完都不续播() {
+    fn 太靠前不建记录快看完则整份清掉() {
+        let file = path("a");
         let mut store = ProgressStore::default();
-        assert!(!store.record(Path::new("a.mp4"), 3.0, 600.0));
-        assert!(store.get(Path::new("a.mp4")).is_none(), "片头几秒不建记录");
+        assert!(!store.add_mark(&file, 3.0, 600.0));
+        assert!(!store.set_position(&file, 3.0, 600.0));
+        assert_eq!(store.count(&file), 0);
 
-        store.record(Path::new("a.mp4"), 30.0, 600.0);
-        assert_eq!(store.resume(Path::new("a.mp4")), Some(30.0));
+        store.set_position(&file, 30.0, 600.0);
+        assert_eq!(store.resume(&file), Some(30.0));
 
-        // 时间线拖到结尾再退出：这条记录被当作「看完了」删掉。
-        assert!(store.record(Path::new("a.mp4"), 598.0, 600.0));
-        assert!(store.get(Path::new("a.mp4")).is_none());
-        assert_eq!(store.resume(Path::new("a.mp4")), None);
+        // 拖到结尾再退出：整份记录被当作「看完了」清掉。
+        assert!(store.add_mark(&file, 598.0, 600.0));
+        assert_eq!(store.count(&file), 0);
+        assert_eq!(store.resume(&file), None);
     }
 
     #[test]
     fn 不知道时长时照常续播() {
+        let file = path("a");
         let mut store = ProgressStore::default();
-        store.record(Path::new("a.mp4"), 90.0, 0.0);
-        assert_eq!(store.resume(Path::new("a.mp4")), Some(90.0));
-        assert_eq!(store.resume(Path::new("b.mp4")), None);
+        store.set_position(&file, 90.0, 0.0);
+        assert_eq!(store.resume(&file), Some(90.0));
+        assert_eq!(store.resume(&path("b")), None);
     }
 
     #[test]
-    fn 删除与清空() {
-        let mut store = store(&["a.mp4", "b.mp4"]);
-        assert!(store.forget(Path::new("a.mp4")));
-        assert!(!store.forget(Path::new("a.mp4")));
-        assert_eq!(store.entries().len(), 1);
-        assert!(store.clear());
-        assert!(!store.clear());
+    fn 删除单条与清空整份() {
+        let file = path("a");
+        let mut store = ProgressStore::default();
+        store.add_mark(&file, 30.0, 600.0);
+        store.add_mark(&file, 90.0, 600.0);
+        assert!(store.remove(&file, 30.0));
+        assert!(!store.remove(&file, 30.0));
+        assert_eq!(store.count(&file), 1);
+
+        assert!(store.clear_file(&file));
+        assert!(!store.clear_file(&file));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn 书签删光但还有停留位置时保留条目() {
+        let file = path("a");
+        let mut store = ProgressStore::default();
+        store.set_position(&file, 120.0, 600.0);
+        store.add_mark(&file, 120.0, 600.0);
+        assert!(store.remove(&file, 120.0));
+        assert_eq!(store.count(&file), 0);
+        assert_eq!(store.resume(&file), Some(120.0), "自动续播不依赖书签");
+    }
+
+    #[test]
+    fn 明确停在开头时不退回旧书签() {
+        let file = path("a");
+        let mut store = ProgressStore::default();
+        store.set_position(&file, 100.0, 600.0);
+        store.add_mark(&file, 100.0, 600.0);
+        // 用户主动拖回 0 并退出：下次就该从 0 开始。
+        store.set_position(&file, 0.0, 600.0);
+        assert_eq!(store.resume(&file), None);
+    }
+
+    #[test]
+    fn 清空全部() {
+        let mut store = ProgressStore::default();
+        store.add_mark(&path("a"), 30.0, 600.0);
+        store.add_mark(&path("b"), 30.0, 600.0);
+        assert!(store.clear_all());
+        assert!(!store.clear_all());
         assert!(store.is_empty());
     }
 
     #[test]
     fn 负位置与nan被拒() {
+        let file = path("a");
         let mut store = ProgressStore::default();
-        assert!(!store.record(Path::new("a.mp4"), -12.0, 600.0));
-        assert!(!store.record(Path::new("a.mp4"), f64::NAN, 600.0));
-        assert!(!store.record(Path::new("a.mp4"), f64::INFINITY, 600.0));
+        assert!(!store.add_mark(&file, -12.0, 600.0));
+        assert!(!store.add_mark(&file, f64::NAN, 600.0));
+        assert!(!store.add_mark(&file, f64::INFINITY, 600.0));
+        assert!(!store.set_position(&file, f64::NAN, 600.0));
         assert!(store.is_empty());
     }
 
     #[test]
     fn json往返保留路径位置与顺序() {
-        let store = store(&["d:/a.mp4", "d:/b.mp4"]);
+        let mut store = ProgressStore::default();
+        store.set_position(&path("a"), 33.0, 600.0);
+        store.add_mark(&path("a"), 30.0, 600.0);
+        store.add_mark(&path("b"), 50.0, 600.0);
         let text = serde_json::to_string(&store).unwrap();
         let read: ProgressStore = serde_json::from_str(&text).unwrap();
-        assert_eq!(read.entries(), store.entries());
-        assert_eq!(read.entries()[0].path, PathBuf::from("d:/b.mp4"));
+        assert_eq!(read, store);
+        assert_eq!(read.files()[0].path, path("b"));
+        assert_eq!(read.count(&path("a")), 1);
+        assert_eq!(read.resume(&path("a")), Some(33.0));
     }
 
     #[test]
-    fn 读盘时收拾重复路径与超量() {
-        let mut entries: Vec<ProgressEntry> = (0..PROGRESS_LIMIT + 5)
-            .map(|index| ProgressEntry {
-                path: PathBuf::from(format!("e:/m/{index}.mp4")),
-                position: index as f64 + 10.0,
-                duration: 0.0,
-                updated: 0,
-            })
-            .collect();
-        // 重复路径只留第一条（最靠前的）。
-        entries.insert(0, entries[0].clone());
-        let store = ProgressStore { entries }.sanitized();
-        assert_eq!(store.entries().len(), PROGRESS_LIMIT);
-        assert_eq!(store.entries()[0].path, PathBuf::from("e:/m/0.mp4"));
-        let mut seen = 0;
-        for (index, entry) in store.entries().iter().enumerate() {
-            assert_eq!(entry.path, PathBuf::from(format!("e:/m/{index}.mp4")));
-            seen += 1;
+    fn 读盘时收拾重复与超量() {
+        let mut store = ProgressStore::default();
+        for index in 0..(MARKS_PER_FILE + 3) {
+            store.add_mark(&path("a"), index as f64 * 10.0 + 10.0, 600.0);
         }
-        assert_eq!(seen, PROGRESS_LIMIT);
+        store.add_mark(&path("b"), 20.0, 600.0);
+        // 手动塞重复文件，模拟手改过的 JSON。
+        let duplicate = store.files()[0].clone();
+        store.files.push(duplicate);
+        let dirty = ProgressStore {
+            files: store.files.clone(),
+        }
+        .sanitized();
+        assert_eq!(dirty.files().len(), 2);
+        let count: usize = dirty.files().iter().map(|file| file.marks.len()).sum();
+        assert_eq!(count, MARKS_PER_FILE + 1);
+    }
+
+    #[test]
+    fn 旧版单条格式能读成一条书签() {
+        let legacy = r#"{"entries":[
+            {"path":"e:/media/a.mp4","position":42.5,"duration":600.0,"updated":11},
+            {"path":"e:/media/b.mp4","position":90.0}
+        ]}"#;
+        let store = parse_legacy(legacy).unwrap();
+        assert_eq!(store.files().len(), 2);
+        assert_eq!(store.resume(&path("a")), Some(42.5));
+        assert_eq!(store.resume(&path("b")), Some(90.0));
+        assert_eq!(store.count(&path("b")), 1);
     }
 }

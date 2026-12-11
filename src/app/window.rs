@@ -366,6 +366,8 @@ impl PlayerApp {
 
     /// 小窗拖进度条：直接跳到某一秒。
     pub(super) fn seek_to(&mut self, position: f64, cx: &mut Context<Self>) {
+        self.remember_before_seek();
+        self.note_seek_target(position);
         self.send(Command::SeekAbsolute(position));
         self.poke();
         cx.notify();

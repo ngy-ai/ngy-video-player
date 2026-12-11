@@ -82,11 +82,17 @@ impl PlayerApp {
                 }
 
                 items.push(BarItem::Separator);
-                // 上次看到哪儿：最近十条，点一条就从那儿接着放。
-                let progress_label = if self.progress.is_empty() {
+                // 当前文件记下的位置：最多十条，点一条就跳过去。
+                let count = self
+                    .snapshot
+                    .path
+                    .as_deref()
+                    .map(|path| self.progress.count(path))
+                    .unwrap_or(0);
+                let progress_label = if count == 0 {
                     "播放进度…".to_string()
                 } else {
-                    format!("播放进度…（{} 条）", self.progress.entries().len())
+                    format!("播放进度…（{count} 条）")
                 };
                 items.push(BarItem::Entry(BarEntry::new(progress_label, ShowProgress)));
 

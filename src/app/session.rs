@@ -55,6 +55,7 @@ impl PlayerApp {
             progress: ProgressStore::load(),
             progress_seen: None,
             progress_saved_at: Instant::now(),
+            progress_paused: true,
             progress_dialog: false,
             pending_start: None,
             subtitle_delay: 0.0,

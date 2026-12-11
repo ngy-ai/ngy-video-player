@@ -506,6 +506,9 @@ impl PlayerApp {
 
     pub(super) fn end_progress_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(position) = self.dragging.take() {
+            // 先把拖动前的位置记一条，松手跳走之后还能从进度面板跳回来。
+            self.remember_before_seek();
+            self.note_seek_target(position);
             self.send(Command::SeekAbsolute(position));
             self.poke();
             cx.notify();
