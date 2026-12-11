@@ -283,6 +283,7 @@ impl Render for PlayerApp {
                     || this.on_subtitle_dialog_key(event, cx)
                     || this.on_sequence_manager_key(event, cx)
                     || this.on_timecode_key(event, cx)
+                    || this.on_progress_key(event, cx)
                 {
                     cx.stop_propagation();
                     return;
@@ -484,6 +485,7 @@ impl Render for PlayerApp {
             .children(self.render_subtitle_dialog(cx))
             .children(self.render_sequence_manager_dialog(cx))
             .children(self.render_timecode_dialog(cx))
+            .children(self.render_progress_dialog(cx))
             .children(self.render_mixer_panel(cx))
             .children(self.render_playlist_import_dialog(cx))
             .children(self.render_file_info(cx))
@@ -497,6 +499,9 @@ impl Render for PlayerApp {
 
 impl Drop for PlayerApp {
     fn drop(&mut self) {
+        // 退出前补最后一次进度：播放中写盘按 30 秒摊开，最后这几秒不该丢。
+        self.track_playback_progress();
+        self.progress.save();
         // 窗口关闭时必须让 mpv 停下来，否则音频线程会继续跑到进程退出。
         if let Some(engine) = &self.engine {
             engine.shutdown();

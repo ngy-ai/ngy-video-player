@@ -4,6 +4,16 @@ use super::super::*;
 
 impl PlayerApp {
     pub(in crate::app) fn on_ended(&mut self, reason: EndReason, cx: &mut Context<Self>) {
+        // 正常放完（含单集循环）等于「看完了」：把这条进度删掉，下次重开从头放，
+        // 而不是续在最后一帧。换片 / 停止不走到这里，进度留给下一次。
+        if reason == EndReason::Eof {
+            if let Some(path) = self.snapshot.path.clone()
+                && self.progress.forget(&path)
+            {
+                self.progress.save();
+            }
+            self.progress_seen = None;
+        }
         // `Stopped` 是「被 stop、或正在播的文件被新文件顶掉」，不是放完了。
         // 换歌 / 删除当前项都会顺带触发它，跟着往前走会白跳一个文件。
         if matches!(
@@ -97,7 +107,22 @@ impl PlayerApp {
     }
 
     pub(in crate::app) fn load_file(&mut self, path: &std::path::Path) {
+        // 换片前先把当前位置记下来：下面马上就把快照里的位置归零了，
+        // 等引擎的 Dirty 回来时「上一部看到哪儿」已经没了。
+        self.track_playback_progress();
         let url = path.to_string_lossy().to_string();
+        // 起点有两种来源：用户从进度列表里明确挑的那一条优先，其次是
+        // 「打开时自动续播」开关决定的自动续播。都没有就从 0 开始。
+        let start = match self.pending_start.take() {
+            Some((pending, position)) if pending == path => Some(position),
+            _ => {
+                if self.settings.resume_progress {
+                    self.progress.resume(path)
+                } else {
+                    None
+                }
+            }
+        };
         self.snapshot.position = 0.0;
         self.snapshot.duration = 0.0;
         self.snapshot.tracks.clear();
@@ -109,7 +134,10 @@ impl PlayerApp {
         // 会同步清掉小窗的画面，并挡住通道里迟到的旧帧。
         self.begin_load(path);
         self.clear_preview();
-        self.send(Command::Load { url, start: None });
+        self.send(Command::Load { url, start });
+        if let Some(start) = start {
+            self.flash(format!("从 {} 继续播放", format_time(start)));
+        }
         // 字幕延迟是逐文件选项：换片后 mpv 会把它归零，界面这一份也得跟着清，
         // 否则菜单里显示的还是上一部片子的数字。这里再显式发一次 0，不赌默认行为。
         self.subtitle_delay = 0.0;

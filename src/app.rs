@@ -17,6 +17,7 @@ use crate::{
         Command, EndReason, Engine, EngineOptions, LoopMode, PlayerEvent, Snapshot, TrackKind,
     },
     playlist::{self, DropSpot, Playlist, PlaylistSet},
+    progress::ProgressStore,
     settings::{DecodeMode, OnTop, RenderMode, Rotation, Settings, VideoAspect, normalize_speed},
     timeline::{
         AssetId, ExportSettings, Project, Tick, UndoHistory, ViewState,
@@ -140,6 +141,7 @@ mod playlist_ops;
 mod playlist_sort;
 mod playlist_ui;
 mod preview_proxy;
+mod progress;
 mod project_autosave;
 mod project_export;
 mod project_file;
@@ -271,6 +273,18 @@ pub struct PlayerApp {
     convert_generation: u64,
     /// A-B 循环的标记点。
     ab_loop: AbLoop,
+    /// 逐个文件的播放进度（最多 10 条）。
+    progress: ProgressStore,
+    /// 上一次记进 `progress` 的位置。播放中位置一直在变，隔一段才写一次。
+    progress_seen: Option<(PathBuf, f64)>,
+    /// 上一次把进度写盘的时刻。写盘比写内存更贵，按间隔摊开。
+    progress_saved_at: Instant,
+    /// 「播放进度」面板是否打开。
+    progress_dialog: bool,
+    /// 用户从进度列表里手工挑了一条：下一次装载这个文件要落到的位置。
+    ///
+    /// 与设置里的自动续播分开：自动续播看开关，这一条是明确的「从这儿继续」。
+    pending_start: Option<(PathBuf, f64)>,
     /// 字幕延迟（秒）。正数表示字幕延后出现。
     ///
     /// mpv 的 `sub-delay` 是逐文件的，换片会自动归零；界面这份要跟着一起清掉，

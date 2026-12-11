@@ -82,6 +82,15 @@ impl PlayerApp {
                 }
 
                 items.push(BarItem::Separator);
+                // 上次看到哪儿：最近十条，点一条就从那儿接着放。
+                let progress_label = if self.progress.is_empty() {
+                    "播放进度…".to_string()
+                } else {
+                    format!("播放进度…（{} 条）", self.progress.entries().len())
+                };
+                items.push(BarItem::Entry(BarEntry::new(progress_label, ShowProgress)));
+
+                items.push(BarItem::Separator);
                 // A-B 循环：标记只对当前文件有效，换片会自动失效。
                 let ab_start = self.ab_loop.start;
                 let ab_end = self.ab_loop.end;
@@ -383,6 +392,7 @@ impl PlayerApp {
             BarAction::Next => self.next_file(cx),
             BarAction::Seek(delta) => self.seek_by(delta, cx),
             BarAction::SetLoop(mode) => self.set_loop(mode, cx),
+            BarAction::ShowProgress => self.open_progress_dialog(cx),
             BarAction::SetOnTop(mode) => self.set_on_top(mode),
             BarAction::TogglePlaylist => self.toggle_playlist(window),
             BarAction::ToggleFullscreen => self.toggle_fullscreen(window),

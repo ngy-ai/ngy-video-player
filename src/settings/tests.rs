@@ -41,6 +41,15 @@ fn 老配置缺字幕安全框时按关处理() {
 }
 
 #[test]
+fn 老配置缺自动续播时按开处理() {
+    let settings: Settings = serde_json::from_str(r#"{"volume": 50}"#).unwrap();
+    assert!(
+        settings.resume_progress,
+        "「记住播放进度」是新功能，老配置没有这个键时应当默认开"
+    );
+}
+
+#[test]
 fn 字幕安全框开关往返存盘() {
     let settings = Settings {
         show_safe_area: true,

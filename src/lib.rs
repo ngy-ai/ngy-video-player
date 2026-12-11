@@ -20,6 +20,7 @@ pub mod multicam;
 pub mod platform;
 pub mod player;
 pub mod playlist;
+pub mod progress;
 pub mod proxy;
 pub mod remux;
 pub mod scenes;

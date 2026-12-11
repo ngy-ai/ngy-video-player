@@ -76,6 +76,8 @@ pub(super) enum BarAction {
     Next,
     Seek(f64),
     SetLoop(LoopMode),
+    /// 打开「播放进度」面板：最近十条记录，挑一条继续。
+    ShowProgress,
     SetOnTop(OnTop),
     TogglePlaylist,
     ToggleFullscreen,

@@ -5,7 +5,7 @@ use super::super::*;
 impl PlayerApp {
     /// 只重置设置窗口里出现的项。
     ///
-    /// 音量、播放进度、窗口大小、面板宽度都是「用着用着调出来的」，恢复出厂值会让
+    /// 音量、进度表里的记录、窗口大小、面板宽度都是「用着用着调出来的」，恢复出厂值会让
     /// 用户为了一次误点重新调一遍；它们也不在这扇窗口里，不该被一个看不见的按钮改掉。
     pub(super) fn restore_default_settings(&mut self, cx: &mut Context<Self>) {
         let defaults = Settings::default();
@@ -20,6 +20,7 @@ impl PlayerApp {
         self.settings.on_top = defaults.on_top;
         self.settings.preview_proxy = defaults.preview_proxy;
         self.settings.auto_proxy = defaults.auto_proxy;
+        self.settings.resume_progress = defaults.resume_progress;
         self.settings.maintain_associations = defaults.maintain_associations;
         self.settings.save();
 

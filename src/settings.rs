@@ -1,7 +1,7 @@
 //! 偏好设置：音量、循环模式、面板开合，以及上次打开的目录。
 //!
-//! 只存「用户改过就希望记住」的东西。播放位置之类不做记忆——大多数场景下
-//! 用户并不希望下次打开时从上次中断的地方接着放。
+//! 只存「用户改过就希望记住」的偏好；逐个文件的播放进度按文件存另一份
+//! （`progress.json`，见 `crate::progress`），几秒就变一次，不跟设置抢同一份文件。
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -369,6 +369,12 @@ pub struct Settings {
     ///
     /// 默认关：看片时不需要参考线。只在工程模式生效，不进导出成片也不进截图。
     pub show_safe_area: bool,
+    /// 打开文件时从上次记下的位置接着放。
+    ///
+    /// 默认开：这正是「记住播放进度」想要的效果。关掉只影响自动续播，
+    /// 记录仍然会更新，「播放 > 播放进度…」里依旧能手工挑一条继续。
+    #[serde(default = "default_resume_progress")]
+    pub resume_progress: bool,
 }
 
 impl Default for Settings {
@@ -402,6 +408,7 @@ impl Default for Settings {
             render_cache: true,
             render_cache_limit_mb: crate::timeline::DEFAULT_LIMIT_MB,
             show_safe_area: false,
+            resume_progress: true,
         }
     }
 }
@@ -447,6 +454,10 @@ fn default_render_cache_limit_mb() -> u64 {
 }
 
 fn default_mini_on_top() -> bool {
+    true
+}
+
+fn default_resume_progress() -> bool {
     true
 }
 
@@ -536,6 +547,11 @@ pub fn config_path() -> Option<PathBuf> {
 /// 出问题时也更容易判断是哪一份文件坏了。
 pub fn playlists_path() -> Option<PathBuf> {
     config_path().map(|path| path.with_file_name("playlists.json"))
+}
+
+/// 播放进度的存档位置：同样单独一份，几秒就更新一次。
+pub fn progress_path() -> Option<PathBuf> {
+    config_path().map(|path| path.with_file_name("progress.json"))
 }
 
 /// 导出预设的位置：和设置、播放列表放在同一个目录。

@@ -52,6 +52,11 @@ impl PlayerApp {
             convert: None,
             convert_generation: 0,
             ab_loop: AbLoop::default(),
+            progress: ProgressStore::load(),
+            progress_seen: None,
+            progress_saved_at: Instant::now(),
+            progress_dialog: false,
+            pending_start: None,
             subtitle_delay: 0.0,
             remux: None,
             remux_generation: 0,
@@ -341,6 +346,8 @@ impl PlayerApp {
                         if let Some(engine) = &this.engine {
                             this.snapshot = engine.snapshot();
                         }
+                        // 播放中每隔几秒在这里留一次进度；暂停与换片另有入口。
+                        this.track_playback_progress();
                         cx.notify();
                     }
                     PlayerEvent::Frame { image, epoch } => {
